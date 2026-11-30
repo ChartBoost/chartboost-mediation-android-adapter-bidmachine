@@ -532,11 +532,11 @@ class BidMachineAdapter : PartnerAdapter {
 
         override fun onAdShowFailed(
             ad: BannerView,
-            error: BMError,
+            bmError: BMError,
         ) {
             PartnerLogController.log(
                 SHOW_FAILED,
-                "Failed to show banner ${getChartboostMediationError(error)}",
+                "Failed to show banner ${getChartboostMediationError(bmError)}",
             )
             ad.destroy()
         }
@@ -608,13 +608,13 @@ class BidMachineAdapter : PartnerAdapter {
 
         override fun onAdShowFailed(
             ad: InterstitialAd,
-            error: BMError,
+            bmError: BMError,
         ) {
             PartnerLogController.log(
                 SHOW_FAILED,
-                "Failed to show interstitial ${getChartboostMediationError(error)}",
+                "Failed to show interstitial ${getChartboostMediationError(bmError)}",
             )
-            ad.destroy()
+            (ad as Ad).destroy()
             bidMachineInterstitialAds.remove(request.identifier)
         }
 
@@ -651,7 +651,7 @@ class BidMachineAdapter : PartnerAdapter {
                 ),
                 null,
             )
-            ad.destroy()
+            (ad as Ad).destroy()
             bidMachineInterstitialAds.remove(request.identifier)
         }
     }
@@ -683,13 +683,13 @@ class BidMachineAdapter : PartnerAdapter {
 
         override fun onAdShowFailed(
             ad: RewardedAd,
-            error: BMError,
+            bmError: BMError,
         ) {
             PartnerLogController.log(
                 SHOW_FAILED,
-                "Failed to show rewarded ad ${getChartboostMediationError(error)}",
+                "Failed to show rewarded ad ${getChartboostMediationError(bmError)}",
             )
-            ad.destroy()
+            (ad as Ad).destroy()
             bidMachineRewardedAds.remove(request.identifier)
         }
 
@@ -726,7 +726,7 @@ class BidMachineAdapter : PartnerAdapter {
                 ),
                 null,
             )
-            ad.destroy()
+            (ad as Ad).destroy()
             bidMachineRewardedAds.remove(request.identifier)
         }
 
@@ -769,8 +769,10 @@ class BidMachineAdapter : PartnerAdapter {
                 Result.failure(ChartboostMediationAdException(ChartboostMediationError.ShowError.AdNotFound))
             }
 
-            is InterstitialAd -> canShowAd(ad::canShow, ad::show)
-            is RewardedAd -> canShowAd(ad::canShow, ad::show)
+            // BidMachine's fullscreen ads inherit canShow() and destroy() through an internal class,
+            // which some Kotlin compilers can't resolve, so these calls go through the public Ad interface.
+            is InterstitialAd -> canShowAd((ad as Ad)::canShow, ad::show)
+            is RewardedAd -> canShowAd((ad as Ad)::canShow, ad::show)
 
             else -> {
                 PartnerLogController.log(
