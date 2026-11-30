@@ -10,6 +10,7 @@ package com.chartboost.mediation.bidmachineadapter
 import android.app.Activity
 import android.content.Context
 import android.util.Size
+import com.chartboost.chartboostmediationsdk.ChartboostMediationSdk
 import com.chartboost.chartboostmediationsdk.ad.ChartboostMediationBannerAdView.ChartboostMediationBannerSize.Companion.asSize
 import com.chartboost.chartboostmediationsdk.domain.*
 import com.chartboost.chartboostmediationsdk.utils.PartnerLogController
@@ -43,21 +44,22 @@ import com.chartboost.core.consent.ConsentKey
 import com.chartboost.core.consent.ConsentKeys
 import com.chartboost.core.consent.ConsentValue
 import com.chartboost.core.consent.ConsentValues
-import io.bidmachine.AdsFormat
+import io.bidmachine.Ad
+import io.bidmachine.AdLoadCallback
+import io.bidmachine.BMError
 import io.bidmachine.BidMachine
-import io.bidmachine.PriceFloorParams
-import io.bidmachine.banner.BannerListener
-import io.bidmachine.banner.BannerRequest
-import io.bidmachine.banner.BannerSize
-import io.bidmachine.banner.BannerView
-import io.bidmachine.interstitial.InterstitialAd
-import io.bidmachine.interstitial.InterstitialListener
-import io.bidmachine.interstitial.InterstitialRequest
-import io.bidmachine.models.RequestBuilder
-import io.bidmachine.rewarded.RewardedAd
-import io.bidmachine.rewarded.RewardedListener
-import io.bidmachine.rewarded.RewardedRequest
-import io.bidmachine.utils.BMError
+import io.bidmachine.BidTokenCallback
+import io.bidmachine.format.bannerad.BannerListener
+import io.bidmachine.format.bannerad.BannerView
+import io.bidmachine.format.interstitialad.InterstitialAd
+import io.bidmachine.format.interstitialad.InterstitialListener
+import io.bidmachine.format.rewardedad.RewardedAd
+import io.bidmachine.format.rewardedad.RewardedListener
+import io.bidmachine.model.BannerAdSize
+import io.bidmachine.model.BidMachineConfiguration
+import io.bidmachine.model.ConsentData
+import io.bidmachine.model.MediationInfo
+import io.bidmachine.model.Placement
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.json.Json
@@ -74,6 +76,26 @@ class BidMachineAdapter : PartnerAdapter {
          * Key for parsing the BidMachine SDK source ID.
          */
         private const val SOURCE_ID_KEY = "source_id"
+
+        /**
+         * Key of the BidMachine custom parameter that holds the encoded URL key sent with bid requests.
+         */
+        private const val ENCODED_URL_KEY = "chartboost_encoded_url_key"
+
+        /**
+         * Key of the BidMachine placement extra that holds the price floor.
+         */
+        private const val PRICE_FLOOR_KEY = "price_floor"
+
+        /**
+         * The mediation name reported to BidMachine.
+         */
+        private const val MEDIATION_NAME = "chartboost"
+
+        /**
+         * Key of the IAB TCF "GDPR applies" value in the default shared preferences.
+         */
+        private const val TCF_GDPR_APPLIES_KEY = "IABTCF_gdprApplies"
     }
 
     /**
@@ -82,22 +104,52 @@ class BidMachineAdapter : PartnerAdapter {
     override var configuration: PartnerAdapterConfiguration = BidMachineAdapterConfiguration
 
     /**
-     * A map of BidMachine interstitial ads keyed by a request identifier.
+     * A map of BidMachine interstitial ads keyed by a request identifier. BidMachine does not hold
+     * on to loaded ads, so the adapter keeps them until they are closed or destroyed.
      */
     private val bidMachineInterstitialAds = mutableMapOf<String, InterstitialAd>()
 
     /**
-     * A map of BidMachine rewarded ads keyed by a request identifier.
+     * A map of BidMachine rewarded ads keyed by a request identifier. BidMachine does not hold
+     * on to loaded ads, so the adapter keeps them until they are closed or destroyed.
      */
     private val bidMachineRewardedAds = mutableMapOf<String, RewardedAd>()
 
     /**
+     * Guards the privacy signals below and the [BidMachine.setConsentData] call made from them.
+     */
+    private val consentLock = Any()
+
+    /**
+     * Whether GDPR applies, or null if unknown.
+     */
+    private var gdprApplies: Boolean? = null
+
+    /**
+     * Whether the user gave GDPR consent, or null if unknown.
+     */
+    private var gdprConsent: Boolean? = null
+
+    /**
+     * Whether the user is subject to COPPA, or null if unknown.
+     */
+    private var coppa: Boolean? = null
+
+    /**
+     * The IAB GPP string, or null if there is none.
+     */
+    private var gppString: String? = null
+
+    /**
      * Initialize the BidMachine Ads SDK so that it is ready to request ads.
+     *
+     * BidMachine initializes in the background and queues requests made before it finishes, so
+     * setup succeeds as soon as the BidMachine instance is created.
      *
      * @param context The current [Context].
      * @param partnerConfiguration Configuration object containing relevant data to initialize BidMachine.
      *
-     * @return Result.success(Unit) if BidMachine successfully initialized, Result.failure(Exception) otherwise.
+     * @return Result.success if BidMachine was initialized, Result.failure(Exception) otherwise.
      */
     override suspend fun setUp(
         context: Context,
@@ -105,39 +157,34 @@ class BidMachineAdapter : PartnerAdapter {
     ): Result<Map<String, Any>> {
         PartnerLogController.log(SETUP_STARTED)
 
-        return suspendCancellableCoroutine { continuation ->
-            fun resumeOnce(result: Result<Map<String, Any>>) {
-                if (continuation.isActive) {
-                    continuation.resume(result)
-                }
-            }
-
+        val sourceId =
             Json.decodeFromJsonElement<String>(
                 (partnerConfiguration.credentials as JsonObject).getValue(SOURCE_ID_KEY),
             ).trim()
-                .takeIf { it.isNotEmpty() }?.let { sourceId ->
-                    bidMachineInterstitialAds.clear()
-                    bidMachineRewardedAds.clear()
-                    BidMachine.initialize(context, sourceId) {
-                        if (BidMachine.isInitialized()) {
-                            PartnerLogController.log(SETUP_SUCCEEDED)
-                            resumeOnce(Result.success(emptyMap()))
-                        } else {
-                            PartnerLogController.log(SETUP_FAILED)
-                            resumeOnce(
-                                Result.failure(
-                                    ChartboostMediationAdException(ChartboostMediationError.InitializationError.Unknown),
-                                ),
-                            )
-                        }
-                    }
-                } ?: run {
-                PartnerLogController.log(SETUP_FAILED, "Missing source ID.")
-                resumeOnce(
-                    Result.failure(ChartboostMediationAdException(ChartboostMediationError.InitializationError.InvalidCredentials)),
-                )
-            }
+
+        if (sourceId.isEmpty()) {
+            PartnerLogController.log(SETUP_FAILED, "Missing source ID.")
+            return Result.failure(ChartboostMediationAdException(ChartboostMediationError.InitializationError.InvalidCredentials))
         }
+
+        bidMachineInterstitialAds.clear()
+        bidMachineRewardedAds.clear()
+
+        BidMachineAdapterConfiguration.instance =
+            BidMachine.initialize(
+                context.applicationContext,
+                sourceId,
+                BidMachineConfiguration(
+                    MediationInfo(
+                        MEDIATION_NAME,
+                        ChartboostMediationSdk.getVersion(),
+                        configuration.adapterVersion,
+                    ),
+                ),
+            )
+
+        PartnerLogController.log(SETUP_SUCCEEDED)
+        return Result.success(emptyMap())
     }
 
     /**
@@ -154,29 +201,51 @@ class BidMachineAdapter : PartnerAdapter {
     ): Result<Map<String, String>> {
         PartnerLogController.log(BIDDER_INFO_FETCH_STARTED)
 
-        val adFormat =
-            when (request.format) {
-                PartnerAdFormats.BANNER -> AdsFormat.Banner
-                PartnerAdFormats.INTERSTITIAL -> AdsFormat.Interstitial
-                PartnerAdFormats.REWARDED, PartnerAdFormats.REWARDED_INTERSTITIAL -> AdsFormat.Rewarded
-                else -> return Result.success(emptyMap())
+        when (request.format) {
+            PartnerAdFormats.BANNER,
+            PartnerAdFormats.INTERSTITIAL,
+            PartnerAdFormats.REWARDED,
+            PartnerAdFormats.REWARDED_INTERSTITIAL,
+            -> Unit
+            else -> return Result.success(emptyMap())
+        }
+
+        val bidMachine =
+            BidMachineAdapterConfiguration.instance ?: run {
+                PartnerLogController.log(BIDDER_INFO_FETCH_FAILED, "BidMachine is not initialized.")
+                return Result.failure(ChartboostMediationAdException(ChartboostMediationError.PrebidError.Uninitialized))
             }
 
         return suspendCancellableCoroutine { continuation ->
-            BidMachine.getBidToken(context, adFormat) { token ->
+            fun resumeWithToken(token: String) {
                 if (continuation.isActive) {
-                    PartnerLogController.log(if (token.isEmpty()) BIDDER_INFO_FETCH_FAILED else BIDDER_INFO_FETCH_SUCCEEDED)
-                    val encodedUrl = BidMachine.getExtrasParam(context, "chartboost_encoded_url_key") as? String ?: ""
+                    val encodedKey = bidMachine.getCustomParams()[ENCODED_URL_KEY] as? String ?: ""
                     continuation.resume(
                         Result.success(
                             mapOf(
-                                "encoded_key" to encodedUrl,
+                                "encoded_key" to encodedKey,
                                 "token" to token,
-                            )
-                        )
+                            ),
+                        ),
                     )
                 }
             }
+
+            bidMachine.collectToken(
+                bidTokenCallback =
+                    object : BidTokenCallback {
+                        override fun onCollected(bidToken: String) {
+                            PartnerLogController.log(if (bidToken.isEmpty()) BIDDER_INFO_FETCH_FAILED else BIDDER_INFO_FETCH_SUCCEEDED)
+                            resumeWithToken(bidToken)
+                        }
+
+                        override fun onCollectionFailed(bmError: BMError) {
+                            // Without a token BidMachine does not bid, which is not a prebid failure.
+                            PartnerLogController.log(BIDDER_INFO_FETCH_FAILED, "Token collection failed: ${bmError.message}")
+                            resumeWithToken("")
+                        }
+                    },
+            )
         }
     }
 
@@ -196,54 +265,55 @@ class BidMachineAdapter : PartnerAdapter {
     ): Result<PartnerAd> {
         PartnerLogController.log(LOAD_STARTED)
 
-        return suspendCancellableCoroutine { continuation ->
-            fun resumeOnce(result: Result<PartnerAd>) {
-                if (continuation.isActive) {
-                    continuation.resume(result)
-                }
+        val bidMachine =
+            BidMachineAdapterConfiguration.instance ?: run {
+                PartnerLogController.log(LOAD_FAILED, "BidMachine is not initialized.")
+                return Result.failure(ChartboostMediationAdException(ChartboostMediationError.LoadError.PartnerNotInitialized))
             }
 
+        val adm = request.adm?.takeIf { it.isNotEmpty() }
+
+        return suspendCancellableCoroutine { continuation ->
             when (request.format) {
                 PartnerAdFormats.BANNER -> {
-                    val bannerBuilder =
-                        BannerRequest.Builder().setSize(getBidMachineBannerAdSize(request.bannerSize?.asSize()))
-                    val bannerRequest =
-                        buildBidMachineAdRequest<BannerRequest>(request, bannerBuilder)
-
-                    attachListener<BannerView>(
-                        ad = BannerView(context),
-                        request = request,
-                        partnerAdListener = partnerAdListener,
-                        continuation = continuation,
-                    ).load(bannerRequest)
+                    val size = getBidMachineBannerAdSize(request.bannerSize?.asSize())
+                    val callback =
+                        createAdLoadCallback<BannerView>(request, continuation) { ad ->
+                            ad.setListener(createBannerViewListener(request, partnerAdListener))
+                        }
+                    if (adm != null) {
+                        bidMachine.loadBanner(adm, size, callback)
+                    } else {
+                        bidMachine.loadBanner(buildPlacement(request), size, callback)
+                    }
                 }
                 PartnerAdFormats.INTERSTITIAL -> {
-                    val interstitialRequest =
-                        buildBidMachineAdRequest<InterstitialRequest>(request, InterstitialRequest.Builder())
-
-                    bidMachineInterstitialAds[request.identifier] =
-                        attachListener<InterstitialAd>(
-                            ad = InterstitialAd(context),
-                            request = request,
-                            partnerAdListener = partnerAdListener,
-                            continuation = continuation,
-                        ).load(interstitialRequest)
+                    val callback =
+                        createAdLoadCallback<InterstitialAd>(request, continuation) { ad ->
+                            ad.setListener(createInterstitialAdListener(request, partnerAdListener))
+                            bidMachineInterstitialAds[request.identifier] = ad
+                        }
+                    if (adm != null) {
+                        bidMachine.loadInterstitial(adm, callback)
+                    } else {
+                        bidMachine.loadInterstitial(buildPlacement(request), callback)
+                    }
                 }
                 PartnerAdFormats.REWARDED, PartnerAdFormats.REWARDED_INTERSTITIAL -> {
-                    val rewardedRequest =
-                        buildBidMachineAdRequest<RewardedRequest>(request, RewardedRequest.Builder())
-
-                    bidMachineRewardedAds[request.identifier] =
-                        attachListener<RewardedAd>(
-                            ad = RewardedAd(context),
-                            request = request,
-                            partnerAdListener = partnerAdListener,
-                            continuation = continuation,
-                        ).load(rewardedRequest)
+                    val callback =
+                        createAdLoadCallback<RewardedAd>(request, continuation) { ad ->
+                            ad.setListener(createRewardedAdListener(request, partnerAdListener))
+                            bidMachineRewardedAds[request.identifier] = ad
+                        }
+                    if (adm != null) {
+                        bidMachine.loadRewarded(adm, callback)
+                    } else {
+                        bidMachine.loadRewarded(buildPlacement(request), callback)
+                    }
                 }
                 else -> {
                     PartnerLogController.log(LOAD_FAILED)
-                    resumeOnce(
+                    continuation.resume(
                         Result.failure(ChartboostMediationAdException(ChartboostMediationError.LoadError.UnsupportedAdFormat)),
                     )
                 }
@@ -291,6 +361,8 @@ class BidMachineAdapter : PartnerAdapter {
      */
     override suspend fun invalidate(partnerAd: PartnerAd): Result<PartnerAd> {
         PartnerLogController.log(INVALIDATE_STARTED)
+        bidMachineInterstitialAds.remove(partnerAd.request.identifier)
+        bidMachineRewardedAds.remove(partnerAd.request.identifier)
         return destroyBidMachineAd(partnerAd)
     }
 
@@ -299,9 +371,9 @@ class BidMachineAdapter : PartnerAdapter {
         consents: Map<ConsentKey, ConsentValue>,
         modifiedKeys: Set<ConsentKey>,
     ) {
-        val consent = consents[configuration.partnerId]?.takeIf { it.isNotBlank() }
-            ?: consents[ConsentKeys.GDPR_CONSENT_GIVEN]?.takeIf { it.isNotBlank() }
-        var userConsented = false
+        val consent =
+            consents[configuration.partnerId]?.takeIf { it.isNotBlank() }
+                ?: consents[ConsentKeys.GDPR_CONSENT_GIVEN]?.takeIf { it.isNotBlank() }
         consent?.let {
             PartnerLogController.log(
                 when (it) {
@@ -310,72 +382,35 @@ class BidMachineAdapter : PartnerAdapter {
                     else -> GDPR_CONSENT_UNKNOWN
                 },
             )
-            userConsented = it == ConsentValues.GRANTED
         }
 
-        consents[ConsentKeys.TCF]?.let {
-            BidMachine.setConsentConfig(userConsented, it)
+        val tcfGdprApplies =
+            context
+                .getSharedPreferences("${context.packageName}_preferences", Context.MODE_PRIVATE)
+                .getInt(TCF_GDPR_APPLIES_KEY, -1)
+
+        val gpp = consents[ConsentKeys.GPP]?.takeIf { it.isNotBlank() }
+        if (ConsentKeys.GPP in modifiedKeys) {
+            PartnerLogController.log(CUSTOM, "GPP string: $gpp")
         }
 
-        consents[ConsentKeys.USP]?.let {
-            PartnerLogController.log(CUSTOM, "US Privacy String: $it")
-
-            BidMachine.setUSPrivacyString(it)
-        }
-
-        val sharedPrefs =
-            context.getSharedPreferences("${context.packageName}_preferences", Context.MODE_PRIVATE)
-        sharedPrefs.getInt("IABTCF_gdprApplies", -1).takeIf { it != -1 }?.let {
-            BidMachine.setSubjectToGDPR(it == 1)
+        // BidMachine reads the TCF and US Privacy strings from the default shared preferences itself.
+        updateConsentData {
+            gdprConsent =
+                when (consent) {
+                    ConsentValues.GRANTED -> true
+                    ConsentValues.DENIED -> false
+                    else -> null
+                }
+            gdprApplies =
+                when {
+                    tcfGdprApplies != -1 -> tcfGdprApplies == 1
+                    consents[ConsentKeys.GDPR_CONSENT_GIVEN] == ConsentValues.DOES_NOT_APPLY -> false
+                    else -> null
+                }
+            gppString = gpp
         }
     }
-
-    /**
-     * Attach the corresponding listener to the passed BidMachine ad.
-     *
-     * @param ad An [Any] instance of a BidMachine ad.
-     * @param request An [PartnerAdLoadRequest] instance containing relevant data for the current ad load call.
-     * @param partnerAdListener A [PartnerAdListener] to notify Chartboost Mediation of ad events.
-     * @param continuation A [CancellableContinuation] to notify when the [Result] has succeeded or failed.
-     */
-    private inline fun <reified T> attachListener(
-        ad: Any,
-        request: PartnerAdLoadRequest,
-        partnerAdListener: PartnerAdListener,
-        continuation: CancellableContinuation<Result<PartnerAd>>,
-    ): T =
-        when (ad) {
-            is BannerView -> {
-                ad.setListener(
-                    createBannerViewListener(
-                        request = request,
-                        partnerAdListener = partnerAdListener,
-                        continuation = continuation,
-                    ),
-                ) as T
-            }
-            is InterstitialAd -> {
-                ad.setListener(
-                    createInterstitialAdListener(
-                        request = request,
-                        partnerAdListener = partnerAdListener,
-                        continuation = continuation,
-                    ),
-                ) as T
-            }
-            is RewardedAd -> {
-                ad.setListener(
-                    createRewardedAdListener(
-                        request = request,
-                        partnerAdListener = partnerAdListener,
-                        continuation = continuation,
-                    ),
-                ) as T
-            }
-            else -> {
-                ad as T
-            }
-        }
 
     /**
      * Notify BidMachine of the COPPA subjectivity.
@@ -395,83 +430,100 @@ class BidMachineAdapter : PartnerAdapter {
             },
         )
 
-        BidMachine.setCoppa(isUserUnderage)
+        updateConsentData { coppa = isUserUnderage }
     }
 
     /**
-     * Build a BidMachine ad request.
+     * Update the privacy signals and pass all of them to BidMachine. BidMachine keeps only the
+     * latest [ConsentData], so every call carries every signal.
+     *
+     * @param update Updates the privacy signals.
+     */
+    private fun updateConsentData(update: () -> Unit) {
+        synchronized(consentLock) {
+            update()
+            BidMachine.setConsentData(
+                ConsentData
+                    .Builder()
+                    .setGdprApplies(gdprApplies)
+                    .setGdprConsent(gdprConsent)
+                    .setCoppa(coppa)
+                    .setGppString(gppString)
+                    .build(),
+            )
+        }
+    }
+
+    /**
+     * Build the BidMachine placement for a non-programmatic load, with the waterfall price as the price floor.
      *
      * @param request An [PartnerAdLoadRequest] instance containing relevant data for the current ad load call.
-     * @param bidMachineBuilder A [RequestBuilder] instance to
      */
-    private inline fun <reified T> buildBidMachineAdRequest(
-        request: PartnerAdLoadRequest,
-        bidMachineBuilder: RequestBuilder<*, *>,
-    ): T {
-        val adm = request.adm ?: ""
-        return if (adm.isNotEmpty()) {
-            bidMachineBuilder.setBidPayload(adm).build() as T
-        } else {
-            val price = try {
+    private fun buildPlacement(request: PartnerAdLoadRequest): Placement {
+        val price =
+            try {
                 (request.partnerSettings["price"] as? String?)?.toDouble() ?: 0.0
             } catch (e: NumberFormatException) {
                 0.0
             }
-            bidMachineBuilder.setPlacementId(request.partnerPlacement)
-                .setPriceFloorParams(
-                    PriceFloorParams().addPriceFloor(price),
+        return Placement(request.partnerPlacement, mapOf(PRICE_FLOOR_KEY to price))
+    }
+
+    /**
+     * Create the callback for a BidMachine ad load.
+     *
+     * @param request An [PartnerAdLoadRequest] instance containing relevant data for the current ad load call.
+     * @param continuation A [CancellableContinuation] to notify when the [Result] has succeeded or failed.
+     * @param onLoaded Sets up the loaded ad before the load is reported.
+     */
+    private fun <T : Ad> createAdLoadCallback(
+        request: PartnerAdLoadRequest,
+        continuation: CancellableContinuation<Result<PartnerAd>>,
+        onLoaded: (T) -> Unit,
+    ) = object : AdLoadCallback<T> {
+        override fun onAdLoaded(ad: T) {
+            onLoaded(ad)
+            PartnerLogController.log(LOAD_SUCCEEDED)
+            if (continuation.isActive) {
+                continuation.resume(
+                    Result.success(
+                        PartnerAd(
+                            ad = ad,
+                            details = emptyMap(),
+                            request = request,
+                        ),
+                    ),
                 )
-                .build() as T
+            }
+        }
+
+        override fun onAdLoadFailed(bmError: BMError) {
+            PartnerLogController.log(LOAD_FAILED, bmError.message)
+            if (continuation.isActive) {
+                continuation.resume(Result.failure(ChartboostMediationAdException(getChartboostMediationError(bmError))))
+            }
         }
     }
 
     /**
-     * Attempt to load a BidMachine banner ad.
+     * Create the listener for a BidMachine banner ad.
      *
      * @param request An [PartnerAdLoadRequest] instance containing relevant data for the current ad load call.
      * @param partnerAdListener A [PartnerAdListener] to notify Chartboost Mediation of ad events.
-     * @param continuation A [CancellableContinuation] to notify when the [Result] has succeeded or failed.
-     *
-     * @return Result.success(PartnerAd) if the ad was successfully loaded, Result.failure(Exception) otherwise.
      */
     private fun createBannerViewListener(
         request: PartnerAdLoadRequest,
         partnerAdListener: PartnerAdListener,
-        continuation: CancellableContinuation<Result<PartnerAd>>,
     ) = object : BannerListener {
-        fun resumeOnce(result: Result<PartnerAd>) {
-            if (continuation.isActive) {
-                continuation.resume(result)
-            }
+        override fun onAdPresented(ad: BannerView) {
+            PartnerLogController.log(CUSTOM, "Banner presented.")
         }
 
-        override fun onAdLoaded(banner: BannerView) {
-            PartnerLogController.log(LOAD_SUCCEEDED)
-            resumeOnce(
-                Result.success(
-                    PartnerAd(
-                        ad = banner,
-                        details = emptyMap(),
-                        request = request,
-                    ),
-                ),
-            )
-        }
-
-        override fun onAdLoadFailed(
-            banner: BannerView,
-            error: BMError,
-        ) {
-            PartnerLogController.log(LOAD_FAILED, ChartboostMediationError.LoadError.NoFill.cause.toString())
-            banner.destroy()
-            resumeOnce(Result.failure(ChartboostMediationAdException(getChartboostMediationError(error))))
-        }
-
-        override fun onAdImpression(banner: BannerView) {
+        override fun onAdImpression(ad: BannerView) {
             PartnerLogController.log(DID_TRACK_IMPRESSION)
             partnerAdListener.onPartnerAdImpression(
                 PartnerAd(
-                    ad = banner,
+                    ad = ad,
                     details = emptyMap(),
                     request = request,
                 ),
@@ -479,32 +531,32 @@ class BidMachineAdapter : PartnerAdapter {
         }
 
         override fun onAdShowFailed(
-            banner: BannerView,
+            ad: BannerView,
             error: BMError,
         ) {
             PartnerLogController.log(
                 SHOW_FAILED,
                 "Failed to show banner ${getChartboostMediationError(error)}",
             )
-            banner.destroy()
+            ad.destroy()
         }
 
-        override fun onAdClicked(banner: BannerView) {
+        override fun onAdClicked(ad: BannerView) {
             PartnerLogController.log(DID_CLICK)
             partnerAdListener.onPartnerAdClicked(
                 PartnerAd(
-                    ad = banner,
+                    ad = ad,
                     details = emptyMap(),
                     request = request,
                 ),
             )
         }
 
-        override fun onAdExpired(banner: BannerView) {
+        override fun onAdExpired(ad: BannerView) {
             PartnerLogController.log(DID_EXPIRE)
             partnerAdListener.onPartnerAdExpired(
                 PartnerAd(
-                    ad = banner,
+                    ad = ad,
                     details = emptyMap(),
                     request = request,
                 ),
@@ -522,56 +574,25 @@ class BidMachineAdapter : PartnerAdapter {
     private fun getBidMachineBannerAdSize(size: Size?) =
         size?.height?.let {
             when {
-                it in 50 until 90 -> BannerSize.Size_320x50
-                it in 90 until 250 -> BannerSize.Size_728x90
-                it >= 250 -> BannerSize.Size_300x250
-                else -> BannerSize.Size_320x50
+                it in 50 until 90 -> BannerAdSize.Banner
+                it in 90 until 250 -> BannerAdSize.Leaderboard
+                it >= 250 -> BannerAdSize.MediumRectangle
+                else -> BannerAdSize.Banner
             }
-        } ?: BannerSize.Size_320x50
+        } ?: BannerAdSize.Banner
 
     /**
-     * Attempt to load a BidMachine interstitial ad.
+     * Create the listener for a BidMachine interstitial ad.
      *
      * @param request An [PartnerAdLoadRequest] instance containing data to load the ad with.
      * @param partnerAdListener A [PartnerAdListener] to notify Chartboost Mediation of ad events.
-     *
-     * @return Result.success(PartnerAd) if the ad was successfully loaded, Result.failure(Exception) otherwise.
      */
     private fun createInterstitialAdListener(
         request: PartnerAdLoadRequest,
         partnerAdListener: PartnerAdListener,
-        continuation: CancellableContinuation<Result<PartnerAd>>,
     ) = object : InterstitialListener {
-        fun resumeOnce(result: Result<PartnerAd>) {
-            if (continuation.isActive) {
-                continuation.resume(result)
-            }
-        }
-
-        override fun onAdLoaded(ad: InterstitialAd) {
-            PartnerLogController.log(LOAD_SUCCEEDED)
-            resumeOnce(
-                Result.success(
-                    PartnerAd(
-                        ad = ad,
-                        details = emptyMap(),
-                        request = request,
-                    ),
-                ),
-            )
-        }
-
-        override fun onAdLoadFailed(
-            ad: InterstitialAd,
-            error: BMError,
-        ) {
-            PartnerLogController.log(LOAD_FAILED, error.message)
-            bidMachineInterstitialAds.remove(request.identifier)
-            resumeOnce(
-                Result.failure(
-                    ChartboostMediationAdException(getChartboostMediationError(error)),
-                ),
-            )
+        override fun onAdPresented(ad: InterstitialAd) {
+            PartnerLogController.log(CUSTOM, "Interstitial presented.")
         }
 
         override fun onAdImpression(ad: InterstitialAd) {
@@ -591,7 +612,7 @@ class BidMachineAdapter : PartnerAdapter {
         ) {
             PartnerLogController.log(
                 SHOW_FAILED,
-                "Failed to show banner ${getChartboostMediationError(error)}",
+                "Failed to show interstitial ${getChartboostMediationError(error)}",
             )
             ad.destroy()
             bidMachineInterstitialAds.remove(request.identifier)
@@ -620,10 +641,7 @@ class BidMachineAdapter : PartnerAdapter {
             bidMachineInterstitialAds.remove(request.identifier)
         }
 
-        override fun onAdClosed(
-            ad: InterstitialAd,
-            isFinished: Boolean,
-        ) {
+        override fun onAdClosed(ad: InterstitialAd) {
             PartnerLogController.log(DID_DISMISS)
             partnerAdListener.onPartnerAdDismissed(
                 PartnerAd(
@@ -639,48 +657,17 @@ class BidMachineAdapter : PartnerAdapter {
     }
 
     /**
-     * Attempt to load a BidMachine rewarded ad.
+     * Create the listener for a BidMachine rewarded ad.
      *
      * @param request The [PartnerAdLoadRequest] containing relevant data for the current ad load call.
      * @param partnerAdListener A [PartnerAdListener] to notify Chartboost Mediation of ad events.
-     *
-     * @return Result.success(PartnerAd) if the ad was successfully loaded, Result.failure(Exception) otherwise.
      */
     private fun createRewardedAdListener(
         request: PartnerAdLoadRequest,
         partnerAdListener: PartnerAdListener,
-        continuation: CancellableContinuation<Result<PartnerAd>>,
     ) = object : RewardedListener {
-        fun resumeOnce(result: Result<PartnerAd>) {
-            if (continuation.isActive) {
-                continuation.resume(result)
-            }
-        }
-
-        override fun onAdLoaded(ad: RewardedAd) {
-            PartnerLogController.log(LOAD_SUCCEEDED)
-            resumeOnce(
-                Result.success(
-                    PartnerAd(
-                        ad = ad,
-                        details = emptyMap(),
-                        request = request,
-                    ),
-                ),
-            )
-        }
-
-        override fun onAdLoadFailed(
-            ad: RewardedAd,
-            error: BMError,
-        ) {
-            PartnerLogController.log(LOAD_FAILED)
-            bidMachineRewardedAds.remove(request.identifier)
-            resumeOnce(
-                Result.failure(
-                    ChartboostMediationAdException(getChartboostMediationError(error)),
-                ),
-            )
+        override fun onAdPresented(ad: RewardedAd) {
+            PartnerLogController.log(CUSTOM, "Rewarded ad presented.")
         }
 
         override fun onAdImpression(ad: RewardedAd) {
@@ -700,7 +687,7 @@ class BidMachineAdapter : PartnerAdapter {
         ) {
             PartnerLogController.log(
                 SHOW_FAILED,
-                "Failed to show banner ${getChartboostMediationError(error)}",
+                "Failed to show rewarded ad ${getChartboostMediationError(error)}",
             )
             ad.destroy()
             bidMachineRewardedAds.remove(request.identifier)
@@ -729,10 +716,7 @@ class BidMachineAdapter : PartnerAdapter {
             bidMachineRewardedAds.remove(request.identifier)
         }
 
-        override fun onAdClosed(
-            ad: RewardedAd,
-            isFinished: Boolean,
-        ) {
+        override fun onAdClosed(ad: RewardedAd) {
             PartnerLogController.log(DID_DISMISS)
             partnerAdListener.onPartnerAdDismissed(
                 PartnerAd(
@@ -806,20 +790,16 @@ class BidMachineAdapter : PartnerAdapter {
      * @return Result.success(PartnerAd) if the ad was successfully destroyed, Result.failure(Exception) otherwise.
      */
     private fun destroyBidMachineAd(partnerAd: PartnerAd): Result<PartnerAd> {
-        fun destroyAd(destroy: () -> Unit): Result<PartnerAd> {
-            destroy()
-            PartnerLogController.log(INVALIDATE_SUCCEEDED)
-            return Result.success(partnerAd)
-        }
-
         return when (val ad = partnerAd.ad) {
             null -> {
                 PartnerLogController.log(INVALIDATE_SUCCEEDED)
                 Result.success(partnerAd)
             }
-            is BannerView -> destroyAd(ad::destroy)
-            is InterstitialAd -> destroyAd(ad::destroy)
-            is RewardedAd -> destroyAd(ad::destroy)
+            is Ad -> {
+                ad.destroy()
+                PartnerLogController.log(INVALIDATE_SUCCEEDED)
+                Result.success(partnerAd)
+            }
 
             else -> {
                 PartnerLogController.log(INVALIDATE_FAILED, "Ad is not an instance of BannerView, InterstitialAd, or RewardedAd.")
@@ -831,20 +811,21 @@ class BidMachineAdapter : PartnerAdapter {
     /**
      * Convert a given BidMachine error into a [ChartboostMediationError].
      *
-     * @param error The BidMachine error code to convert.
+     * @param error The BidMachine error to convert.
      *
      * @return The corresponding [ChartboostMediationError].
      */
     private fun getChartboostMediationError(error: BMError?) =
-        when (error) {
-            BMError.NoConnection -> ChartboostMediationError.OtherError.NoConnectivity
-            BMError.Request -> ChartboostMediationError.LoadError.InvalidAdRequest
-            BMError.Server -> ChartboostMediationError.OtherError.AdServerError
-            BMError.AlreadyShown -> ChartboostMediationError.ShowError.ShowInProgress
-            BMError.Expired, BMError.Destroyed -> ChartboostMediationError.ShowError.AdExpired
-            BMError.NoFill -> ChartboostMediationError.LoadError.NoFill
-            BMError.TimeoutError -> ChartboostMediationError.LoadError.AdRequestTimeout
-            BMError.InternalUnknownError -> ChartboostMediationError.OtherError.InternalError
+        when (error?.code) {
+            BMError.NO_CONNECTION -> ChartboostMediationError.OtherError.NoConnectivity
+            BMError.HTTP_BAD_REQUEST -> ChartboostMediationError.LoadError.InvalidAdRequest
+            BMError.HTTP_SERVER_ERROR -> ChartboostMediationError.OtherError.AdServerError
+            BMError.WAS_USED_ALREADY -> ChartboostMediationError.ShowError.ShowInProgress
+            BMError.WAS_EXPIRED, BMError.WAS_DESTROYED -> ChartboostMediationError.ShowError.AdExpired
+            BMError.NO_CONTENT -> ChartboostMediationError.LoadError.NoFill
+            BMError.TIMEOUT -> ChartboostMediationError.LoadError.AdRequestTimeout
+            BMError.INTERNAL -> ChartboostMediationError.OtherError.InternalError
+            BMError.NOT_INITIALIZED -> ChartboostMediationError.LoadError.PartnerNotInitialized
 
             else -> ChartboostMediationError.OtherError.PartnerError
         }
