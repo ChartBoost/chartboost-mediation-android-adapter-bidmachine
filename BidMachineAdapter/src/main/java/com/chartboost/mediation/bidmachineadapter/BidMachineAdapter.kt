@@ -482,19 +482,23 @@ class BidMachineAdapter : PartnerAdapter {
         onLoaded: (T) -> Unit,
     ) = object : AdLoadCallback<T> {
         override fun onAdLoaded(ad: T) {
+            if (!continuation.isActive) {
+                // The load already timed out or was canceled, so nothing will show or invalidate this ad.
+                PartnerLogController.log(CUSTOM, "Ad loaded after its load ended. Destroying it.")
+                ad.destroy()
+                return
+            }
             onLoaded(ad)
             PartnerLogController.log(LOAD_SUCCEEDED)
-            if (continuation.isActive) {
-                continuation.resume(
-                    Result.success(
-                        PartnerAd(
-                            ad = ad,
-                            details = emptyMap(),
-                            request = request,
-                        ),
+            continuation.resume(
+                Result.success(
+                    PartnerAd(
+                        ad = ad,
+                        details = emptyMap(),
+                        request = request,
                     ),
-                )
-            }
+                ),
+            )
         }
 
         override fun onAdLoadFailed(bmError: BMError) {
