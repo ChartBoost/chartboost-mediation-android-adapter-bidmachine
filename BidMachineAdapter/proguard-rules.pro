@@ -21,3 +21,7 @@
 #-renamesourcefileattribute SourceFile
 
 -keep class com.chartboost.** { *; }
+
+# BidMachine's public model types, such as FirstPartyData and its Builder. Apps and bridges can
+# build them by reflection, and the BidMachine SDK ships no keep rules for them.
+-keep class io.bidmachine.model.** { public *; }

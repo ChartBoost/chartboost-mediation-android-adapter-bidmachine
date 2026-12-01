@@ -10,8 +10,8 @@ package com.chartboost.mediation.bidmachineadapter
 import com.chartboost.chartboostmediationsdk.domain.PartnerAdapterConfiguration
 import com.chartboost.chartboostmediationsdk.utils.PartnerLogController
 import io.bidmachine.BidMachine
-import io.bidmachine.Publisher
-import io.bidmachine.TargetingParams
+import io.bidmachine.BidMachineInstance
+import io.bidmachine.model.FirstPartyData
 
 object BidMachineAdapterConfiguration : PartnerAdapterConfiguration {
     /**
@@ -78,28 +78,27 @@ object BidMachineAdapterConfiguration : PartnerAdapterConfiguration {
         }
 
     /**
-     * Globally set targeting parameters.
+     * BidMachine first-party data: the user profile and the app and publisher facts. It is applied
+     * to the adapter's BidMachine instance at setup and whenever it is set. Set it to null to clear it.
      */
-    var targetingParams: TargetingParams? = null
+    @Volatile
+    var firstPartyData: FirstPartyData? = null
         set(value) {
             field = value
-            BidMachine.setTargetingParams(value)
+            instance?.setFirstPartyData(value)
             PartnerLogController.log(
                 PartnerLogController.PartnerAdapterEvents.CUSTOM,
-                "BidMachine targeting parameters set with $value",
+                "BidMachine first-party data ${if (value != null) "set" else "cleared"}.",
             )
         }
 
     /**
-     * BidMachine Publisher information.
+     * The BidMachine SDK instance the adapter creates at setup.
      */
-    var publisher: Publisher? = null
+    @Volatile
+    internal var instance: BidMachineInstance? = null
         set(value) {
             field = value
-            BidMachine.setPublisher(publisher)
-            PartnerLogController.log(
-                PartnerLogController.PartnerAdapterEvents.CUSTOM,
-                "BidMachine publisher information set with: $publisher",
-            )
+            value?.setFirstPartyData(firstPartyData)
         }
 }

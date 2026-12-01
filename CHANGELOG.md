@@ -11,6 +11,14 @@ All official releases can be found on this repository's [releases page](https://
 
 ## Mediation 5
 
+### 5.4.0.0.0
+- This version of the adapter has been certified with BidMachine Ads SDK 4.0.0.
+- Migrate to the BidMachine Ads SDK 4.0.0 API.
+- Add `BidMachineAdapterConfiguration.firstPartyData` to pass BidMachine first-party data (user profile, app and publisher facts), which BidMachine Ads SDK 4.0.0 no longer takes globally.
+- Remove `BidMachineAdapterConfiguration.targetingParams` and `publisher`, because BidMachine Ads SDK 4.0.0 removed `TargetingParams` and `Publisher`. Use `firstPartyData` instead.
+- Pass the GPP string to BidMachine.
+- Stop passing the TCF and US Privacy strings to BidMachine. BidMachine Ads SDK 4.0.0 reads them from the default shared preferences itself.
+
 ### 5.3.8.0.0
 - This version of the adapter has been certified with BidMachine Ads SDK 3.8.0.
 
